@@ -393,6 +393,7 @@ struct ModelK : Model {
             wbf8 = s.wbf8, wsf8 = s.wsf8, f8_off = s.f8_off;
             bp16_off = s.bp16_off, wp16_off = s.wp16_off;
             if (const char* sk = getenv("OSR_K_FP8_SKIP")) fp8_skip = sk;
+            else fp8_skip = "enc1,enc2,dec2,dec1";   // default K Exp to deep 4L FP8 (68 dB, -7.1% to -7.7%)
             c.log("preset K mode: %s | inner blocks: %s%s", pdl16 ? "experimental (PDL16+rlin)" : "lossless",
                   fp8 ? "FP8 WMMA (RDNA4)" : "FP16", fp8 && !fp8_skip.empty() ? (" skip=" + fp8_skip).c_str() : "");
         }
