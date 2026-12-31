@@ -68,6 +68,10 @@ patched=(
     src/amd/compiler/aco_insert_waitcnt.cpp
     src/amd/compiler/aco_insert_fp_mode.cpp
     src/amd/compiler/aco_elf.cpp
+    src/amd/compiler/aco_scheduler_ilp.cpp
+    src/amd/compiler/aco_scheduler.cpp
+    src/amd/compiler/aco_live_var_analysis.cpp
+    src/amd/compiler/aco_interface.cpp
     src/amd/common/amdgpu_devices.c
     src/amd/common/ac_gpu_info.h
     src/amd/common/ac_gpu_info.c
@@ -101,6 +105,11 @@ verify_patched_markers() {
     grep -q is_gfx1200 "$source/src/amd/compiler/aco_elf.cpp" || { echo "FATAL: is_gfx1200 missing in aco_elf.cpp" >&2; exit 1; }
     grep -q ONR_ACO_LDS_B128 "$source/src/amd/common/nir/ac_nir.c" || { echo "FATAL: ONR_ACO_LDS_B128 missing in ac_nir.c" >&2; exit 1; }
     grep -q ONR_ACO_LDS_B128 "$source/src/amd/common/nir/ac_nir_lower_mem_access_bit_sizes.c" || { echo "FATAL: ONR_ACO_LDS_B128 missing in ac_nir_lower_mem_access_bit_sizes.c" >&2; exit 1; }
+    grep -q ONR_ACO_ILP_WINDOW "$source/src/amd/compiler/aco_scheduler_ilp.cpp" || { echo "FATAL: ONR_ACO_ILP_WINDOW missing in aco_scheduler_ilp.cpp" >&2; exit 1; }
+    grep -q ONR_ACO_LDS_WINDOW "$source/src/amd/compiler/aco_scheduler.cpp" || { echo "FATAL: ONR_ACO_LDS_WINDOW missing in aco_scheduler.cpp" >&2; exit 1; }
+    grep -q ONR_ACO_MIN_WAVES "$source/src/amd/compiler/aco_live_var_analysis.cpp" || { echo "FATAL: ONR_ACO_MIN_WAVES missing in aco_live_var_analysis.cpp" >&2; exit 1; }
+    grep -q ONR_ACO_STORE_NT "$source/src/amd/compiler/aco_interface.cpp" || { echo "FATAL: ONR_ACO_STORE_NT missing in aco_interface.cpp" >&2; exit 1; }
+    grep -q ONR_ACO_LOAD_TH "$source/src/amd/compiler/aco_interface.cpp" || { echo "FATAL: ONR_ACO_LOAD_TH missing in aco_interface.cpp" >&2; exit 1; }
 }
 
 all_mesa_inputs_exist() {
@@ -120,6 +129,7 @@ compute_mesa_stamp() {
             asi/build/mesa/prepare_global_address.py \
             asi/build/mesa/capture.patch \
             asi/build/mesa/global-address.patch \
+            asi/build/mesa/w34b_wave3.patch \
             "${patched_source_paths[@]}" \
             "$radv_so" \
             "$drm_shim" \
@@ -135,6 +145,7 @@ else
     tar -xJf "$tarball" -C "$tmp_patch" --strip-components=1 "${tar_members[@]}"
     python3 asi/build/mesa/prepare_capture.py "$tmp_patch"
     python3 asi/build/mesa/prepare_global_address.py "$tmp_patch"
+    patch -p1 -d "$tmp_patch" < asi/build/mesa/w34b_wave3.patch
     any_changed=0
     for f in "${patched[@]}"; do
         if [[ ! -f "$source/$f" ]] || ! cmp -s "$tmp_patch/$f" "$source/$f"; then
