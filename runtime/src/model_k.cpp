@@ -3,6 +3,7 @@
 // (gpu/tools/net_fast.py record()), hiluma output (hand-written). Temporal state (chroma / luma history in ping-pong,
 // hidden state) lives here. docs/FASE4-K-RUNTIME.md.
 #include "context.hpp"
+#include "osrf8_diff.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -225,38 +226,123 @@ struct ModelK : Model {
             SharedWeights& s = g_sw[c.gpu->key()];
             const bool created_base = (s.refs == 0);
             try {
-                // Optional external post-trained FP8 weights (.osrf8) for the 8 inner layers.
+                // Optional external post-trained FP8 weights (.osrf8diff preferred, or .osrf8) for the 8 inner layers.
                 // Priority: OSR_K_FP8_WEIGHTS env override; otherwise auto-discover local mode-matched file:
-                //   deep4 (default skip=enc1,enc2,dec2,dec1) -> k_fp8_deep4_r3_c2.osrf8
-                //   all8  (OSR_K_FP8_SKIP="")                -> k_fp8_all8_r3_t8.osrf8
+                //   deep4 (default skip=enc1,enc2,dec2,dec1) -> k_fp8_deep4_r3_c2.osrf8diff / .osrf8
+                //   all8  (OSR_K_FP8_SKIP="")                -> k_fp8_all8_r3_t8.osrf8diff / .osrf8
+                auto build_base_f8 = [&](std::vector<uint8_t>& b_wb8, std::vector<float>& b_ws8, std::vector<float>& b_bias,
+                                         std::map<std::string, std::pair<uint32_t, uint32_t>>& b_off) {
+                    b_wb8.clear();
+                    b_ws8.clear();
+                    b_bias.clear();
+                    b_off.clear();
+                    auto pack_mat = [&](const std::string& key, int rows, int K, float s_act) {
+                        const uint32_t byte_off = blob.at(key);
+                        std::vector<float> rowf(static_cast<size_t>(K));
+                        std::vector<uint8_t> qm(static_cast<size_t>(rows) * static_cast<size_t>(K));
+                        for (int r = 0; r < rows; ++r) {
+                            float mx = 0.0f;
+                            for (int k = 0; k < K; ++k) {
+                                const size_t o = byte_off + size_t(r * K + k) * 2u;
+                                const uint16_t h = uint16_t(blob.bytes[o] | (blob.bytes[o + 1] << 8));
+                                const float v = half_to_float(h);
+                                rowf[k] = v;
+                                mx = std::max(mx, std::fabs(v));
+                            }
+                            const float s_raw = std::max(mx / 448.0f, 1e-8f);
+                            b_ws8.push_back(s_raw / s_act);
+                            const float inv = 1.0f / s_raw;
+                            for (int k = 0; k < K; ++k) qm[size_t(r) * size_t(K) + size_t(k)] = k_e4m3_q(rowf[k] * inv);
+                        }
+                        const size_t base = b_wb8.size();
+                        b_wb8.resize(base + size_t(rows) * static_cast<size_t>(K));
+                        size_t out_i = base;
+                        for (int r0 = 0; r0 < rows; r0 += 16) {
+                            for (int k0 = 0; k0 < K; k0 += 32) {
+                                for (int ll = 0; ll < 32; ++ll) {
+                                    const int r = r0 + (ll & 15), kb0 = k0 + ((ll >> 4) * 8), kb1 = kb0 + 16;
+                                    for (int i = 0; i < 8; ++i) b_wb8[out_i++] = qm[size_t(r) * size_t(K) + size_t(kb0 + i)];
+                                    for (int i = 0; i < 8; ++i) b_wb8[out_i++] = qm[size_t(r) * size_t(K) + size_t(kb1 + i)];
+                                }
+                            }
+                        }
+                    };
+                    auto grab_b = [&](const std::string& key, int n) {
+                        const size_t off = blob.at(key);
+                        const size_t cur = b_bias.size();
+                        b_bias.resize(cur + size_t(n));
+                        memcpy(&b_bias[cur], &blob.bytes[off], size_t(n) * 4u);
+                    };
+                    for (int idx = 1; idx <= 9; ++idx) {
+                        if (idx == 5) continue;
+                        const LayerDef& L = kLayers[idx];
+                        const std::string n = L.name;
+                        const int C = L.kind != 'd' ? L.Cin : L.Cout;
+                        const int H = C == 64 ? 2 : 4, X = 32 * H;
+                        while ((b_ws8.size() * 4u) & 255u) b_ws8.push_back(0.0f);
+                        b_off[n] = {uint32_t(b_wb8.size()), uint32_t(b_ws8.size() * 4u)};
+                        for (float sv : {8.0f, 32.0f, 8.0f, 8.0f, 8.0f, 8.0f, 0.0f, 0.0f}) b_ws8.push_back(sv);
+                        if (L.kind == 'd') { pack_mat(n + ".wu", 4 * C, L.Cin, 8.0f); grab_b(n + ".bu", 4 * C); }
+                        pack_mat(n + ".qkv", 3 * X, C, 32.0f);
+                        pack_mat(n + ".wo", C, X, 8.0f);
+                        pack_mat(n + ".w1", 4 * C, C, 8.0f);
+                        pack_mat(n + ".w2", C, 4 * C, 8.0f);
+                        grab_b(n + ".bo", C);
+                        grab_b(n + ".b1", 4 * C);
+                        grab_b(n + ".b2", C);
+                        if (L.kind == 'e') { pack_mat(n + ".wm", L.Cout, 4 * C, 8.0f); grab_b(n + ".bm", L.Cout); }
+                    }
+                };
+                if (const wchar_t* dump_p = _wgetenv(L"OSR_K_DUMP_BASE_OSRF8"); dump_p && dump_p[0]) {
+                    std::vector<uint8_t> d_wb8;
+                    std::vector<float> d_ws8, d_bias;
+                    std::map<std::string, std::pair<uint32_t, uint32_t>> d_off;
+                    build_base_f8(d_wb8, d_ws8, d_bias, d_off);
+                    FILE* df = _wfopen(dump_p, L"wb");
+                    if (df) {
+                        const char magic[8] = {'O', 'S', 'R', 'F', '8', 'K', '0', '1'};
+                        const uint32_t hdr[5] = {1u, 8u, uint32_t(d_wb8.size()), uint32_t(d_ws8.size()), uint32_t(d_bias.size())};
+                        const char resv[36] = {};
+                        fwrite(magic, 1, 8, df);
+                        fwrite(hdr, 4, 5, df);
+                        fwrite(resv, 1, 36, df);
+                        fwrite(d_wb8.data(), 1, d_wb8.size(), df);
+                        fwrite(d_ws8.data(), 4, d_ws8.size(), df);
+                        fwrite(d_bias.data(), 4, d_bias.size(), df);
+                        fclose(df);
+                        c.log("dumped canonical base FP8 weights: %s", osr::u8::text(std::filesystem::path(dump_p)).c_str());
+                    }
+                }
                 std::vector<uint8_t> ext_wb8;
                 std::vector<float> ext_ws8;
                 std::vector<float> ext_bias;
                 bool has_ext_f8 = false;
                 if (fp8_want) {
-                    const char* env_f8p = getenv("OSR_K_FP8_WEIGHTS");
+                    const wchar_t* env_f8p = _wgetenv(L"OSR_K_FP8_WEIGHTS");
                     std::filesystem::path f8_path;
                     bool f8_explicit = false;
                     if (env_f8p && env_f8p[0]) {
-                        f8_path = osr::u8::path(env_f8p);
+                        f8_path = env_f8p;
                         f8_explicit = true;
                     } else {
-                        const char* auto_name = nullptr;
-                        if (fp8_skip_req.empty()) auto_name = "k_fp8_all8_r3_t8.osrf8";
-                        else if (fp8_skip_req == "enc1,enc2,dec2,dec1") auto_name = "k_fp8_deep4_r3_c2.osrf8";
-                        if (auto_name) {
+                        const char* auto_stem = nullptr;
+                        if (fp8_skip_req.empty()) auto_stem = "k_fp8_all8_r3_t8";
+                        else if (fp8_skip_req == "enc1,enc2,dec2,dec1") auto_stem = "k_fp8_deep4_r3_c2";
+                        if (auto_stem) {
+                            const std::string diff_name = std::string(auto_stem) + ".osrf8diff";
+                            const std::string full_name = std::string(auto_stem) + ".osrf8";
                             std::vector<std::filesystem::path> cands;
-                            if (!c.cache_root.empty()) {
-                                const std::filesystem::path cr(c.cache_root);
-                                cands.push_back(cr / auto_name);
-                                cands.push_back(cr / "weights" / auto_name);
-                            }
+                            auto add_root = [&](const std::filesystem::path& r) {
+                                cands.push_back(r / "patches" / diff_name);
+                                cands.push_back(r / diff_name);
+                                cands.push_back(r / "weights" / full_name);
+                                cands.push_back(r / "exports" / full_name);
+                                cands.push_back(r / full_name);
+                            };
+                            if (!c.cache_root.empty()) add_root(std::filesystem::path(c.cache_root));
                             std::error_code ec;
                             const auto cwd = std::filesystem::current_path(ec);
-                            if (!ec) {
-                                cands.push_back(cwd / auto_name);
-                                cands.push_back(cwd / "exports" / auto_name);
-                            }
+                            if (!ec) add_root(cwd);
                             for (const auto& cand : cands) {
                                 std::error_code ec2;
                                 if (std::filesystem::is_regular_file(cand, ec2) && !ec2) {
@@ -273,33 +359,58 @@ struct ModelK : Model {
                                 throw std::runtime_error(std::string("OSR_K_FP8_WEIGHTS: cannot open ") + osr::u8::text(f8_path));
                             c.log("local FP8 weights not readable, falling back to PTQ: %s", osr::u8::text(f8_path).c_str());
                         } else {
-                            char magic[8] = {};
-                            uint32_t hdr[5] = {};
-                            char resv[36] = {};
-                            bool ok = fread(magic, 1, 8, ff) == 8 && memcmp(magic, "OSRF8K01", 8) == 0 &&
-                                      fread(hdr, 4, 5, ff) == 5 && fread(resv, 1, 36, ff) == 36 &&
-                                      hdr[0] == 1 && hdr[1] == 8;
-                            if (ok) {
-                                ext_wb8.resize(hdr[2]);
-                                ext_ws8.resize(hdr[3]);
-                                ext_bias.resize(hdr[4]);
-                                ok = fread(ext_wb8.data(), 1, ext_wb8.size(), ff) == ext_wb8.size() &&
-                                     fread(ext_ws8.data(), 4, ext_ws8.size(), ff) == ext_ws8.size() &&
-                                     fread(ext_bias.data(), 4, ext_bias.size(), ff) == ext_bias.size();
-                            }
+                            fseek(ff, 0, SEEK_END);
+                            const long fsz = ftell(ff);
+                            fseek(ff, 0, SEEK_SET);
+                            std::vector<uint8_t> raw(fsz > 0 ? size_t(fsz) : 0);
+                            const bool read_ok = fsz > 0 && fread(raw.data(), 1, raw.size(), ff) == raw.size();
                             fclose(ff);
+                            bool ok = false;
+                            std::string load_err;
+                            std::string patch_tag;
+                            bool is_diff = false;
+                            if (read_ok && osr::f8diff::is_diff_magic(raw.data(), raw.size())) {
+                                is_diff = true;
+                                std::vector<uint8_t> b_wb8;
+                                std::vector<float> b_ws8, b_bias;
+                                std::map<std::string, std::pair<uint32_t, uint32_t>> b_off;
+                                build_base_f8(b_wb8, b_ws8, b_bias, b_off);
+                                ok = osr::f8diff::apply_patch(raw, b_wb8, b_ws8, b_bias, ext_wb8, ext_ws8, ext_bias, patch_tag, load_err);
+                            } else if (read_ok && raw.size() >= 64 && memcmp(raw.data(), "OSRF8K01", 8) == 0) {
+                                uint32_t hdr[5] = {};
+                                memcpy(hdr, raw.data() + 8, sizeof(hdr));
+                                const size_t expect = 64 + size_t(hdr[2]) + size_t(hdr[3]) * 4u + size_t(hdr[4]) * 4u;
+                                if (hdr[0] == 1 && hdr[1] == 8 && raw.size() == expect) {
+                                    ext_wb8.resize(hdr[2]);
+                                    ext_ws8.resize(hdr[3]);
+                                    ext_bias.resize(hdr[4]);
+                                    const uint8_t* p = raw.data() + 64;
+                                    memcpy(ext_wb8.data(), p, ext_wb8.size()); p += ext_wb8.size();
+                                    memcpy(ext_ws8.data(), p, ext_ws8.size() * 4u); p += ext_ws8.size() * 4u;
+                                    memcpy(ext_bias.data(), p, ext_bias.size() * 4u);
+                                    ok = true;
+                                } else {
+                                    load_err = "invalid OSRF8K01 header or size";
+                                }
+                            } else {
+                                load_err = read_ok ? "unrecognized magic" : "file read failed";
+                            }
                             if (!ok) {
                                 if (f8_explicit)
-                                    throw std::runtime_error(std::string("OSR_K_FP8_WEIGHTS: invalid .osrf8 file ") + osr::u8::text(f8_path));
+                                    throw std::runtime_error(std::string("OSR_K_FP8_WEIGHTS: ") + load_err + " (" + osr::u8::text(f8_path) + ")");
                                 ext_wb8.clear();
                                 ext_ws8.clear();
                                 ext_bias.clear();
-                                c.log("local FP8 weights invalid, falling back to PTQ: %s", osr::u8::text(f8_path).c_str());
+                                c.log("local FP8 %s invalid (%s), falling back to PTQ: %s",
+                                      is_diff ? "diff patch" : "weights", load_err.c_str(), osr::u8::text(f8_path).c_str());
                             } else {
                                 has_ext_f8 = true;
-                                c.log("loaded %s FP8 weights: %s (wb8=%zu B, ws8=%zu f32, bias=%zu f32)",
+                                c.log("loaded %s FP8 %s: %s%s (wb8=%zu B, ws8=%zu f32, bias=%zu f32)",
                                       f8_explicit ? "external" : "auto local",
-                                      osr::u8::text(f8_path).c_str(), ext_wb8.size(), ext_ws8.size(), ext_bias.size());
+                                      is_diff ? "XOR patch" : "weights",
+                                      osr::u8::text(f8_path).c_str(),
+                                      is_diff ? (" [tag=" + patch_tag + "]").c_str() : "",
+                                      ext_wb8.size(), ext_ws8.size(), ext_bias.size());
                             }
                         }
                     }
@@ -471,22 +582,8 @@ struct ModelK : Model {
                             if (L.kind == 'e') { boff += size_t(L.Cout) * 4 * C; soff += size_t(L.Cout); }
                         }
                     } else {
-                        for (int idx = 1; idx <= 9; ++idx) {
-                            if (idx == 5) continue;
-                            const LayerDef& L = kLayers[idx];
-                            const std::string n = L.name;
-                            const int C = L.kind != 'd' ? L.Cin : L.Cout;
-                            const int H = C == 64 ? 2 : 4, X = 32 * H;
-                            while ((ws8.size() * 4u) & 255u) ws8.push_back(0.0f);
-                            f8_off_local[n] = {uint32_t(wb8.size()), uint32_t(ws8.size() * 4u)};
-                            for (float sv : {8.0f, 32.0f, 8.0f, 8.0f, 8.0f, 8.0f, 0.0f, 0.0f}) ws8.push_back(sv);
-                            if (L.kind == 'd') pack_mat(n + ".wu", 4 * C, L.Cin, 8.0f);
-                            pack_mat(n + ".qkv", 3 * X, C, 32.0f);
-                            pack_mat(n + ".wo", C, X, 8.0f);
-                            pack_mat(n + ".w1", 4 * C, C, 8.0f);
-                            pack_mat(n + ".w2", C, 4 * C, 8.0f);
-                            if (L.kind == 'e') pack_mat(n + ".wm", L.Cout, 4 * C, 8.0f);
-                        }
+                        std::vector<float> unused_bias;
+                        build_base_f8(wb8, ws8, unused_bias, f8_off_local);
                     }
                     Buffer wbf8_new = c.gpu->create(wb8.size());
                     try {
