@@ -119,6 +119,7 @@ bool VkCompiler::init(const uint8_t luid[8], std::string& err) {
             vkGetPhysicalDeviceProperties2(d, &p2);
             p_->phys = d;
             name = p2.properties.deviceName;
+            vendor = p2.properties.vendorID;
             driver_version = p2.properties.driverVersion;
             driver_info = drv.driverInfo;
         };
