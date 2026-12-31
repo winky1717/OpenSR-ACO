@@ -527,18 +527,22 @@ struct ModelK : Model {
                             c.log("local FP8 weights not readable, trying next candidate: %s", osr::u8::text(f8_path).c_str());
                             continue;
                         }
-                        fseek(ff, 0, SEEK_END);
-                        const long fsz = ftell(ff);
-                        fseek(ff, 0, SEEK_SET);
-                        std::vector<uint8_t> raw(fsz > 0 ? size_t(fsz) : 0);
-                        const bool read_ok = fsz > 0 && fread(raw.data(), 1, raw.size(), ff) == raw.size();
+                        static constexpr long long kMaxPatchBytes = 16ll * 1024ll * 1024ll;
+                        _fseeki64(ff, 0, SEEK_END);
+                        const long long fsz = _ftelli64(ff);
+                        _fseeki64(ff, 0, SEEK_SET);
+                        const bool size_ok = fsz > 0 && fsz <= kMaxPatchBytes;
+                        std::vector<uint8_t> raw(size_ok ? size_t(fsz) : 0);
+                        const bool read_ok = size_ok && fread(raw.data(), 1, raw.size(), ff) == raw.size();
                         fclose(ff);
 
                         bool ok = false;
                         std::string load_err;
                         std::string patch_tag;
                         bool is_diff = false;
-                        if (read_ok && osr::f8diff::is_diff_magic(raw.data(), raw.size())) {
+                        if (fsz > kMaxPatchBytes) {
+                            load_err = "file exceeds 16 MiB limit";
+                        } else if (read_ok && osr::f8diff::is_diff_magic(raw.data(), raw.size())) {
                             is_diff = true;
                             if (!base_built) {
                                 build_base_f8(b_wb8, b_ws8, b_bias, b_off);
