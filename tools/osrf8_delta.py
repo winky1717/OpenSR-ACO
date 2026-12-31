@@ -31,7 +31,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import struct
 import sys
 from pathlib import Path
@@ -245,7 +244,7 @@ def audit_diff(base_path: Path, target_path: Path, patch_path: Path, window: int
     # Check if any non-trivial stock base window (>= window bytes, not all-zero) appears verbatim in patch body
     body = patch[DIFF_HDR_SIZE:]
     base_windows = set()
-    for i in range(0, len(base) - window + 1, 8):
+    for i in range(0, len(base) - window + 1):
         w = base[i:i + window]
         if any(b != 0 for b in w):
             base_windows.add(w)

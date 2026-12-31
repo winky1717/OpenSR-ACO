@@ -3,6 +3,7 @@
 // Zero external dependencies; mirrors tools/osrf8_delta.py byte-for-byte.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -175,7 +176,7 @@ inline bool apply_patch(const std::vector<uint8_t>& patch,
         const uint32_t off = read_u32(body + pos);
         const uint32_t ln = read_u32(body + pos + 4);
         pos += 8;
-        if (ln == 0 || off < prev_end || size_t(off) + size_t(ln) > total) {
+        if (ln == 0 || off < prev_end || size_t(ln) > total || size_t(off) > total - size_t(ln)) {
             err = "invalid zero_range";
             return false;
         }
@@ -189,7 +190,8 @@ inline bool apply_patch(const std::vector<uint8_t>& patch,
         const uint32_t off = read_u32(body + pos);
         const uint32_t ln = read_u32(body + pos + 4);
         pos += 8;
-        if (ln == 0 || off < prev_end || size_t(off) + size_t(ln) > total || pos + ln > body_bytes) {
+        if (ln == 0 || off < prev_end || size_t(ln) > total || size_t(off) > total - size_t(ln) ||
+            size_t(ln) > body_bytes - pos) {
             err = "invalid chunk bounds";
             return false;
         }
