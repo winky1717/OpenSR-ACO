@@ -216,13 +216,116 @@ struct ModelK : Model {
         const char* env_fp8 = getenv("OSR_K_FP8");
         const bool fp8_want = !c.rdna3 && !c.rdna2 && (env_fp8 ? (env_fp8[0] != '0') : exp) &&
                               !getenv("OSR_NO_FP8") && !getenv("OSR_K_NO_FP8");
+        const std::string fp8_skip_req = []() -> std::string {
+            if (const char* sk = getenv("OSR_K_FP8_SKIP")) return sk;
+            return "enc1,enc2,dec2,dec1";   // default K Exp to deep 4L FP8 (65.68 dB w/ deep4_r3_c2)
+        }();
         {
             std::lock_guard<std::mutex> l(g_sw_m);
             SharedWeights& s = g_sw[c.gpu->key()];
             const bool created_base = (s.refs == 0);
             try {
+                // Optional external post-trained FP8 weights (.osrf8) for the 8 inner layers.
+                // Priority: OSR_K_FP8_WEIGHTS env override; otherwise auto-discover local mode-matched file:
+                //   deep4 (default skip=enc1,enc2,dec2,dec1) -> k_fp8_deep4_r3_c2.osrf8
+                //   all8  (OSR_K_FP8_SKIP="")                -> k_fp8_all8_r3_t8.osrf8
+                std::vector<uint8_t> ext_wb8;
+                std::vector<float> ext_ws8;
+                std::vector<float> ext_bias;
+                bool has_ext_f8 = false;
+                if (fp8_want) {
+                    const char* env_f8p = getenv("OSR_K_FP8_WEIGHTS");
+                    std::filesystem::path f8_path;
+                    bool f8_explicit = false;
+                    if (env_f8p && env_f8p[0]) {
+                        f8_path = osr::u8::path(env_f8p);
+                        f8_explicit = true;
+                    } else {
+                        const char* auto_name = nullptr;
+                        if (fp8_skip_req.empty()) auto_name = "k_fp8_all8_r3_t8.osrf8";
+                        else if (fp8_skip_req == "enc1,enc2,dec2,dec1") auto_name = "k_fp8_deep4_r3_c2.osrf8";
+                        if (auto_name) {
+                            std::vector<std::filesystem::path> cands;
+                            if (!c.cache_root.empty()) {
+                                const std::filesystem::path cr(c.cache_root);
+                                cands.push_back(cr / auto_name);
+                                cands.push_back(cr / "weights" / auto_name);
+                            }
+                            std::error_code ec;
+                            const auto cwd = std::filesystem::current_path(ec);
+                            if (!ec) {
+                                cands.push_back(cwd / auto_name);
+                                cands.push_back(cwd / "exports" / auto_name);
+                            }
+                            for (const auto& cand : cands) {
+                                std::error_code ec2;
+                                if (std::filesystem::is_regular_file(cand, ec2) && !ec2) {
+                                    f8_path = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!f8_path.empty()) {
+                        FILE* ff = _wfopen(f8_path.c_str(), L"rb");
+                        if (!ff) {
+                            if (f8_explicit)
+                                throw std::runtime_error(std::string("OSR_K_FP8_WEIGHTS: cannot open ") + osr::u8::text(f8_path));
+                            c.log("local FP8 weights not readable, falling back to PTQ: %s", osr::u8::text(f8_path).c_str());
+                        } else {
+                            char magic[8] = {};
+                            uint32_t hdr[5] = {};
+                            char resv[36] = {};
+                            bool ok = fread(magic, 1, 8, ff) == 8 && memcmp(magic, "OSRF8K01", 8) == 0 &&
+                                      fread(hdr, 4, 5, ff) == 5 && fread(resv, 1, 36, ff) == 36 &&
+                                      hdr[0] == 1 && hdr[1] == 8;
+                            if (ok) {
+                                ext_wb8.resize(hdr[2]);
+                                ext_ws8.resize(hdr[3]);
+                                ext_bias.resize(hdr[4]);
+                                ok = fread(ext_wb8.data(), 1, ext_wb8.size(), ff) == ext_wb8.size() &&
+                                     fread(ext_ws8.data(), 4, ext_ws8.size(), ff) == ext_ws8.size() &&
+                                     fread(ext_bias.data(), 4, ext_bias.size(), ff) == ext_bias.size();
+                            }
+                            fclose(ff);
+                            if (!ok) {
+                                if (f8_explicit)
+                                    throw std::runtime_error(std::string("OSR_K_FP8_WEIGHTS: invalid .osrf8 file ") + osr::u8::text(f8_path));
+                                ext_wb8.clear();
+                                ext_ws8.clear();
+                                ext_bias.clear();
+                                c.log("local FP8 weights invalid, falling back to PTQ: %s", osr::u8::text(f8_path).c_str());
+                            } else {
+                                has_ext_f8 = true;
+                                c.log("loaded %s FP8 weights: %s (wb8=%zu B, ws8=%zu f32, bias=%zu f32)",
+                                      f8_explicit ? "external" : "auto local",
+                                      osr::u8::text(f8_path).c_str(), ext_wb8.size(), ext_ws8.size(), ext_bias.size());
+                            }
+                        }
+                    }
+                }
                 if (created_base) {
                     std::vector<uint8_t> wb_up = blob.bytes;
+                    if (has_ext_f8 && !ext_bias.empty()) {
+                        size_t bi = 0;
+                        auto patch_b = [&](const std::string& key, int n) {
+                            const size_t off = blob.at(key);
+                            if (bi + size_t(n) > ext_bias.size()) throw std::runtime_error("OSR_K_FP8_WEIGHTS: bias underflow");
+                            memcpy(&wb_up[off], &ext_bias[bi], size_t(n) * 4u);
+                            bi += size_t(n);
+                        };
+                        for (int idx = 1; idx <= 9; ++idx) {
+                            if (idx == 5) continue;
+                            const LayerDef& L = kLayers[idx];
+                            const std::string n = L.name;
+                            const int C = L.kind != 'd' ? L.Cin : L.Cout;
+                            if (L.kind == 'd') patch_b(n + ".bu", 4 * C);
+                            patch_b(n + ".bo", C);
+                            patch_b(n + ".b1", 4 * C);
+                            patch_b(n + ".b2", C);
+                            if (L.kind == 'e') patch_b(n + ".bm", L.Cout);
+                        }
+                    }
                     if (!c.rdna3 && !c.rdna2) {
                         // Append folded dec0.bp (48 -> 16 floats: 4*(v0,v1,v9) + 4*mean(v3..7)) at 256B alignment
                         // so original dec0.bp stays untouched when contexts toggle exp ON/OFF on the same device.
@@ -347,20 +450,43 @@ struct ModelK : Model {
                             }
                         }
                     };
-                    for (int idx = 1; idx <= 9; ++idx) {
-                        if (idx == 5) continue;
-                        const LayerDef& L = kLayers[idx];
-                        const std::string n = L.name;
-                        const int C = L.kind != 'd' ? L.Cin : L.Cout;
-                        const int H = C == 64 ? 2 : 4, X = 32 * H;
-                        while ((ws8.size() * 4u) & 255u) ws8.push_back(0.0f);
-                        f8_off_local[n] = {uint32_t(wb8.size()), uint32_t(ws8.size() * 4u)};
-                        if (L.kind == 'd') pack_mat(n + ".wu", 4 * C, L.Cin, 8.0f);
-                        pack_mat(n + ".qkv", 3 * X, C, 32.0f);
-                        pack_mat(n + ".wo", C, X, 8.0f);
-                        pack_mat(n + ".w1", 4 * C, C, 8.0f);
-                        pack_mat(n + ".w2", C, 4 * C, 8.0f);
-                        if (L.kind == 'e') pack_mat(n + ".wm", L.Cout, 4 * C, 8.0f);
+                    if (has_ext_f8) {
+                        wb8 = std::move(ext_wb8);
+                        ws8 = std::move(ext_ws8);
+                        size_t boff = 0, soff = 0;
+                        for (int idx = 1; idx <= 9; ++idx) {
+                            if (idx == 5) continue;
+                            const LayerDef& L = kLayers[idx];
+                            const std::string n = L.name;
+                            const int C = L.kind != 'd' ? L.Cin : L.Cout;
+                            const int H = C == 64 ? 2 : 4, X = 32 * H;
+                            while ((soff * 4u) & 255u) ++soff;
+                            f8_off_local[n] = {uint32_t(boff), uint32_t(soff * 4u)};
+                            soff += 8; // 8-float per-layer activation scale header
+                            if (L.kind == 'd') { boff += size_t(4 * C) * L.Cin; soff += size_t(4 * C); }
+                            boff += size_t(3 * X) * C; soff += size_t(3 * X);
+                            boff += size_t(C) * X;     soff += size_t(C);
+                            boff += size_t(4 * C) * C; soff += size_t(4 * C);
+                            boff += size_t(C) * 4 * C; soff += size_t(C);
+                            if (L.kind == 'e') { boff += size_t(L.Cout) * 4 * C; soff += size_t(L.Cout); }
+                        }
+                    } else {
+                        for (int idx = 1; idx <= 9; ++idx) {
+                            if (idx == 5) continue;
+                            const LayerDef& L = kLayers[idx];
+                            const std::string n = L.name;
+                            const int C = L.kind != 'd' ? L.Cin : L.Cout;
+                            const int H = C == 64 ? 2 : 4, X = 32 * H;
+                            while ((ws8.size() * 4u) & 255u) ws8.push_back(0.0f);
+                            f8_off_local[n] = {uint32_t(wb8.size()), uint32_t(ws8.size() * 4u)};
+                            for (float sv : {8.0f, 32.0f, 8.0f, 8.0f, 8.0f, 8.0f, 0.0f, 0.0f}) ws8.push_back(sv);
+                            if (L.kind == 'd') pack_mat(n + ".wu", 4 * C, L.Cin, 8.0f);
+                            pack_mat(n + ".qkv", 3 * X, C, 32.0f);
+                            pack_mat(n + ".wo", C, X, 8.0f);
+                            pack_mat(n + ".w1", 4 * C, C, 8.0f);
+                            pack_mat(n + ".w2", C, 4 * C, 8.0f);
+                            if (L.kind == 'e') pack_mat(n + ".wm", L.Cout, 4 * C, 8.0f);
+                        }
                     }
                     Buffer wbf8_new = c.gpu->create(wb8.size());
                     try {
@@ -392,8 +518,7 @@ struct ModelK : Model {
             ++s.refs, wdev = c.gpu->key(), wblob = s.wblob, lut = s.lut, wbt = s.wbt, wq = s.wq;
             wbf8 = s.wbf8, wsf8 = s.wsf8, f8_off = s.f8_off;
             bp16_off = s.bp16_off, wp16_off = s.wp16_off;
-            if (const char* sk = getenv("OSR_K_FP8_SKIP")) fp8_skip = sk;
-            else fp8_skip = "enc1,enc2,dec2,dec1";   // default K Exp to deep 4L FP8 (68 dB, -7.1% to -7.7%)
+            fp8_skip = fp8_skip_req;
             c.log("preset K mode: %s | inner blocks: %s%s", pdl16 ? "experimental (PDL16+rlin)" : "lossless",
                   fp8 ? "FP8 WMMA (RDNA4)" : "FP16", fp8 && !fp8_skip.empty() ? (" skip=" + fp8_skip).c_str() : "");
         }
