@@ -228,8 +228,8 @@ struct ModelK : Model {
             try {
                 // Optional external post-trained FP8 weights (.osrf8diff preferred, or .osrf8) for the 8 inner layers.
                 // Priority: OSR_K_FP8_WEIGHTS env override; otherwise auto-discover local mode-matched file:
-                //   deep4 (default skip=enc1,enc2,dec2,dec1) -> k_fp8_deep4_r3_c2.osrf8diff / .osrf8
-                //   all8  (OSR_K_FP8_SKIP="")                -> k_fp8_all8_r3_t8.osrf8diff / .osrf8
+                //   deep4 (default skip=enc1,enc2,dec2,dec1) -> k_fp8_deep4.osrf8diff / .osrf8
+                //   all8  (OSR_K_FP8_SKIP="" or "none")      -> k_fp8_all8.osrf8diff / .osrf8
                 auto build_base_f8 = [&](std::vector<uint8_t>& b_wb8, std::vector<float>& b_ws8, std::vector<float>& b_bias,
                                          std::map<std::string, std::pair<uint32_t, uint32_t>>& b_off) {
                     b_wb8.clear();
@@ -326,8 +326,8 @@ struct ModelK : Model {
                         f8_explicit = true;
                     } else {
                         const char* auto_stem = nullptr;
-                        if (fp8_skip_req.empty()) auto_stem = "k_fp8_all8_r3_t8";
-                        else if (fp8_skip_req == "enc1,enc2,dec2,dec1") auto_stem = "k_fp8_deep4_r3_c2";
+                        if (fp8_skip_req.empty() || fp8_skip_req == "none") auto_stem = "k_fp8_all8";
+                        else if (fp8_skip_req == "enc1,enc2,dec2,dec1") auto_stem = "k_fp8_deep4";
                         if (auto_stem) {
                             const std::string diff_name = std::string(auto_stem) + ".osrf8diff";
                             const std::string full_name = std::string(auto_stem) + ".osrf8";
