@@ -14,8 +14,10 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_control_flow_attributes : require
 #include "osr_common.glsl"
+#include "osr_flow64.glsl"
 
 layout(local_size_x = 64) in;
 
@@ -101,10 +103,11 @@ void main() {
     const uint cb  = w64_cb();
     const uint cb4 = cb >> 2;
 #if MODE == 1
-    const int wx = int(gl_WorkGroupID.x), wy = int(gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y);
+    const int wx = int(gl_WorkGroupID.x), wy = (p.hob_ != 0ul) ? int(gl_WorkGroupID.y) : int(gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y);
 #else
     const int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
 #endif
+    w64_flow_wait(p.hob_, wx, wy);
     const int bx = 4 * wx - p.sx / 2, by = 4 * wy - p.sy / 2;
 
     W64_MC  acc[4 * NT];
@@ -321,4 +324,5 @@ void main() {
         }
     }
 #endif
+    w64_flow_signal(p.hob_, wx, wy);
 }

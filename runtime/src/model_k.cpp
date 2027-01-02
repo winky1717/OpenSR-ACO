@@ -72,6 +72,15 @@ struct ModelK : Model {
     uint32_t bp16_off = 0, wp16_off = 0;
     bool exp = false;
     bool pdl16 = false;
+    bool k_flow = false;   // OSR_K_FLOW=1: 2D 3x3 window-level Flow sync across Wave64 chains (enc0->enc1->enc2, dec2->dec1->dec0)
+    Buffer flow_buf{};
+    uint64_t flow_off[4]{};   // byte offsets in flow_buf for enc0, enc1, dec2, dec1
+    struct FlowSlotCfg {
+        int wait_id = -1, sig_id = -1;
+        int unx = 0, uny = 0, ux_off = 0, uy_off = 0;
+        int nx_mode = 0;
+    };
+    std::vector<FlowSlotCfg> flow_cfg[8];
     bool fp8 = false;
     std::string fp8_skip;
     std::string k_w64_req;        // OSR_K_W64: "", "1" (LOO best 8 layers), "all" (all 10), or comma-separated groups/layers (c32,c64,c96,c128,enc1,...)
@@ -111,6 +120,9 @@ struct ModelK : Model {
         uint32_t gx, gy, gz;
         ID3D12Resource* r_in[4]{};
         ID3D12Resource* r_out[2]{};
+        int flow_slot = -1;
+        bool flow_wait = false;
+        uint32_t flow_pc_off = 0;
     };
     std::vector<Disp> net[8];   // the block dispatches of each window-shift phase (frame & 7), recorded once in create
 
@@ -694,10 +706,11 @@ struct ModelK : Model {
             if (!c.rdna3 && !c.rdna2) {
                 if (const char* w64e = getenv("OSR_K_W64"); w64e && w64e[0] && strcmp(w64e, "0") != 0)
                     k_w64_req = w64e;
+                k_flow = !k_w64_req.empty() && env_flag_on("OSR_K_FLOW");
             }
-            c.log("preset K mode: %s | inner blocks: %s%s%s", pdl16 ? "experimental (PDL16+rlin)" : "lossless",
+            c.log("preset K mode: %s | inner blocks: %s%s%s%s", pdl16 ? "experimental (PDL16+rlin)" : "lossless",
                   fp8 ? "FP8 WMMA (RDNA4)" : "FP16", fp8 && !fp8_skip.empty() ? (" skip=" + fp8_skip).c_str() : "",
-                  !k_w64_req.empty() ? (" | W64=" + k_w64_req).c_str() : "");
+                  !k_w64_req.empty() ? (" | W64=" + k_w64_req).c_str() : "", k_flow ? " | FLOW=1" : "");
         }
         if (const char* dd = getenv("OSR_DEBUG_DUMP")) {   // development only: blob and table for tools/sr_rt_check.py
             FILE* f = _wfopen((std::filesystem::path(dd) / "blob.bin").c_str(), L"wb");
@@ -716,8 +729,16 @@ struct ModelK : Model {
                 auto [lw, lh] = sz[L.name];
                 const int C = L.kind != 'd' ? L.Cin : L.Cout, pass = int(&L - kLayers) + 1;   // enc i is the skip of dec i, pass 11 - i
                 // the up projections and the last decoder's output (pdl head fused in) stay inside the blocks
-                if (strcmp(L.name, "dec0")) t.push_back({std::string("y_") + L.name, uint64_t(lw) * lh * C * 2, pass, L.kind == 'e' ? 12 - pass : pass + 1});
-                if (L.kind == 'e') t.push_back({std::string("pool_") + L.name, uint64_t(lw / 2) * (lh / 2) * L.Cout * 2, pass, pass + 1});
+                if (strcmp(L.name, "dec0")) {
+                    int last_p = L.kind == 'e' ? 12 - pass : pass + 1;
+                    if (k_flow && last_p >= 9 && last_p < 11) last_p = 11;   // prevent WAR aliasing inside dec2->dec1->dec0 Flow chain
+                    t.push_back({std::string("y_") + L.name, uint64_t(lw) * lh * C * 2, pass, last_p});
+                }
+                if (L.kind == 'e') {
+                    int last_p = pass + 1;
+                    if (k_flow && pass <= 2 && last_p < 3) last_p = 3;      // prevent WAR aliasing inside enc0->enc1->enc2 Flow chain
+                    t.push_back({std::string("pool_") + L.name, uint64_t(lw / 2) * (lh / 2) * L.Cout * 2, pass, last_p});
+                }
             }
         }
         auto use_f8 = [&](const std::string& n) {
@@ -758,6 +779,19 @@ struct ModelK : Model {
         tok_max = cus ? cus : 64;
         if (const char* e = getenv("OSR_K_TOKMAX")) tok_max = uint32_t(atoi(e));   // tests: the pwin_tok / pwin_head choice of another GPU size
         c.log("compute units: %u%s", cus, cus ? "" : " (unknown, 64 assumed)");
+        if (k_flow) {
+            const char* fn[4] = {"enc0", "enc1", "dec2", "dec1"};
+            uint64_t off = 0;
+            for (int i = 0; i < 4; ++i) {
+                auto [w, h] = sz[fn[i]];
+                const uint64_t bytes = ((uint64_t(gdiv(w + 11, 8)) * gdiv(h + 11, 8) * 4u) + 255ull) & ~255ull;
+                flow_off[i] = off;
+                off += bytes;
+            }
+            flow_buf = c.mk("flow_buf", std::max<uint64_t>(off, 256));
+            std::vector<uint8_t> zeros(size_t(flow_buf.size), 0);
+            c.gpu->upload(flow_buf, zeros.data(), zeros.size());
+        }
         for (int f = 0; f < 8; ++f) build_network(c, f, net[f]);
         mvhi = !(c.flags & OSR_CREATE_MV_LOW_RES);
         ldr = !(c.flags & OSR_CREATE_HDR);
@@ -951,8 +985,8 @@ struct ModelK : Model {
             if (run_f8) {
                 auto [wo8, so8] = f8_off.at(n);
                 if (wbf8_w64.res && w64_layer_on(n)) {
-                    pc.a(wbf8_w64.addr + wo8).a(wsf8.addr + so8).a(wbt.res ? wbt.addr : 0);
-                    out.push_back({&k64(c, "blk_" + n + "_f8_w64"), pc, gx, gy, 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}});
+                    pc.a(wbf8_w64.addr + wo8).a(wsf8.addr + so8).a(0);
+                    out.push_back({&k64(c, "blk_" + n + "_f8_w64"), pc, gx, gy, 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}, -1, false, 136u});
                     return;
                 }
                 pc.a(wbf8.addr + wo8).a(wsf8.addr + so8).a(wbt.res ? wbt.addr : 0);
@@ -962,7 +996,7 @@ struct ModelK : Model {
             if ((n == "enc0" || n == "dec0") && wbt.res && w64_layer_on(n)) {
                 pc.a(0).a(0).a(wbt.addr);
                 const std::string kn = (n == "enc0") ? "blk_enc0_w64" : (pdl16 ? "blk_dec0_pdl16_w64" : "blk_dec0_w64");
-                out.push_back({&k64(c, kn), pc, gx, gy, 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}});
+                out.push_back({&k64(c, kn), pc, gx, gy, 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}, -1, false, 120u});
                 return;
             }
             pc.a(0).a(0).a(wbt.res ? wbt.addr : wq.res ? wq.addr : 0);   // the tile-major (or int8) copy after the head buffers' place
@@ -981,6 +1015,48 @@ struct ModelK : Model {
             const std::string n = L.name, e = std::string("enc") + n.substr(3);
             block(L, *src, &c.B("y_" + e), i == 10 ? &c.B("pdl") : nullptr, ".wu", ".bu");
             if (i < 10) src = &c.B("y_" + n);
+        }
+        flow_cfg[frame & 7].clear();
+        if (k_flow && flow_buf.res && w64_layer_on("enc0") && w64_layer_on("enc1") && w64_layer_on("enc2") &&
+            w64_layer_on("dec2") && w64_layer_on("dec1") && w64_layer_on("dec0") && fp8) {
+            // Wire 2D 3x3 Flow on enc0(0)->enc1(1)->enc2(2) and dec2(n-3)->dec1(n-2)->dec0(n-1)
+            const int n_disp = int(out.size());
+            const int idx_e[3] = {0, 1, 2};
+            const int idx_d[3] = {n_disp - 3, n_disp - 2, n_disp - 1};
+            auto sh = [&](int idx) -> std::pair<int, int> {
+                int sx = 0, sy = 0;
+                memcpy(&sx, out[idx].pc.b + 40, 4);
+                memcpy(&sy, out[idx].pc.b + 44, 4);
+                return {sx, sy};
+            };
+            auto add_slot = [&](int di, int wait_id, int sig_id, int up_di, int mode) {
+                FlowSlotCfg cfg;
+                cfg.wait_id = wait_id;
+                cfg.sig_id = sig_id;
+                cfg.nx_mode = (int(out[di].gx) << 2) | mode;
+                if (wait_id >= 0) {
+                    auto [usx, usy] = sh(up_di);
+                    auto [sx, sy] = sh(di);
+                    cfg.unx = int(out[up_di].gx);
+                    cfg.uny = int(out[up_di].gy);
+                    cfg.ux_off = (mode == 1) ? (-sx + (usx >> 1)) : (-(sx >> 1) + usx);
+                    cfg.uy_off = (mode == 1) ? (-sy + (usy >> 1)) : (-(sy >> 1) + usy);
+                }
+                const int sl = int(flow_cfg[frame & 7].size());
+                flow_cfg[frame & 7].push_back(cfg);
+                out[di].flow_slot = sl;
+                out[di].flow_wait = (wait_id >= 0);
+            };
+            if (out[idx_e[0]].flow_pc_off > 0 && out[idx_e[1]].flow_pc_off > 0 && out[idx_e[2]].flow_pc_off > 0) {
+                add_slot(idx_e[0], -1, 0, -1, 1);
+                add_slot(idx_e[1],  0, 1, idx_e[0], 1);
+                add_slot(idx_e[2],  1, -1, idx_e[1], 1);
+            }
+            if (out[idx_d[0]].flow_pc_off > 0 && out[idx_d[1]].flow_pc_off > 0 && out[idx_d[2]].flow_pc_off > 0) {
+                add_slot(idx_d[0], -1, 2, -1, 2);
+                add_slot(idx_d[1],  2, 3, idx_d[0], 2);
+                add_slot(idx_d[2],  3, -1, idx_d[1], 2);
+            }
         }
     }
 
@@ -1120,9 +1196,35 @@ struct ModelK : Model {
         c.gpu->dispatch_sync(*k_in_[c.direct_in ? 1 : 0], pc_in.b, pc_in.n, gdiv(4 * nw, 16), gdiv(2 * nh, 32), 1,
                              {r_col, r_dep, r_mv, r_ex_, r_ch0, r_hid_}, {r_x16_});
         c.gpu->stamp();
-        for (const Disp& d : net[c.frames & 7])
-            c.gpu->dispatch_sync(*d.k, d.pc.b, d.pc.n, d.gx, d.gy, d.gz,
-                                 {d.r_in[0], d.r_in[1], d.r_in[2], d.r_in[3]}, {d.r_out[0], d.r_out[1]});
+        const int fidx = int(c.frames & 7);
+        const uint32_t epoch = uint32_t(c.frames) + 1u;
+        const bool use_flow = k_flow && flow_buf.res && !flow_cfg[fidx].empty();
+        if (use_flow) {
+            for (size_t s = 0; s < flow_cfg[fidx].size(); ++s) {
+                const FlowSlotCfg& cfg = flow_cfg[fidx][s];
+                Blk fp{pin + 256 + 40 * s};
+                fp.a(0, cfg.wait_id >= 0 ? flow_buf.addr + flow_off[cfg.wait_id] : 0ull);
+                fp.a(8, cfg.sig_id >= 0 ? flow_buf.addr + flow_off[cfg.sig_id] : 0ull);
+                fp.i(16, {cfg.unx, cfg.uny, cfg.ux_off, cfg.uy_off, cfg.nx_mode, int(epoch)});
+            }
+        }
+        for (const Disp& d : net[fidx]) {
+            if (use_flow && d.flow_slot >= 0) {
+                PC pc = d.pc;
+                const uint64_t faddr = c.slot_addr(slot) + 256ull + 40ull * uint64_t(d.flow_slot);
+                memcpy(pc.b + d.flow_pc_off, &faddr, 8);
+                if (d.flow_wait) {
+                    c.gpu->clear_tracked();
+                    c.gpu->dispatch(*d.k, pc.b, pc.n, d.gx, d.gy, d.gz);
+                } else {
+                    c.gpu->dispatch_sync(*d.k, pc.b, pc.n, d.gx, d.gy, d.gz,
+                                         {d.r_in[0], d.r_in[1], d.r_in[2], d.r_in[3]}, {d.r_out[0], d.r_out[1]});
+                }
+            } else {
+                c.gpu->dispatch_sync(*d.k, d.pc.b, d.pc.n, d.gx, d.gy, d.gz,
+                                     {d.r_in[0], d.r_in[1], d.r_in[2], d.r_in[3]}, {d.r_out[0], d.r_out[1]});
+            }
+        }
         c.gpu->stamp();
         const PC pc_out = PC().a(c.slot_addr(slot) + 512);
         const Kernel* ko = (c.direct_out && c.ofmt != F_RGBA16F && k_out_p_) ? k_out_p_ : k_out_[c.direct_in ? 1 : 0];

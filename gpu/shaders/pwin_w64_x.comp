@@ -17,11 +17,13 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_float_e4m3 : require
 #extension GL_EXT_shared_memory_block : require
 #include "osr_common.glsl"
 #include "osr_pwin_w64.glsl"
+#include "osr_flow64.glsl"
 
 layout(local_size_x = 64) in;
 
@@ -94,10 +96,11 @@ void main() {
     const uint cb  = w64_cb();
     const uint cb4 = cb >> 2;
 #if MODE == 2 && C == 64 && CIN == 64
-    const int wx = int(gl_WorkGroupID.x), wy = int(gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y);
+    const int wx = int(gl_WorkGroupID.x), wy = (p.wbt_unused != 0ul) ? int(gl_WorkGroupID.y) : int(gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y);
 #else
     const int wx = int(gl_WorkGroupID.x), wy = int(gl_WorkGroupID.y);
 #endif
+    w64_flow_wait(p.wbt_unused, wx, wy);
 
     W64F1R SF_HDR = W64F1R(p.sf8);
     const float S_UP = SF_HDR.v[0], S_N = SF_HDR.v[1], S_O = SF_HDR.v[2];
@@ -473,4 +476,5 @@ void main() {
         }
     }
 #endif
+    w64_flow_signal(p.wbt_unused, wx, wy);
 }
