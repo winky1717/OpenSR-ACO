@@ -747,11 +747,16 @@ struct ModelK : Model {
         auto use_f8_w64 = [&](const std::string& n) {
             return use_f8(n) && wbf8_w64.res && w64_layer_on(n);
         };
+        auto use_f16_w64 = [&](const std::string& n) {
+            return !use_f8(n) && wbt.res && w64_layer_on(n) && (n == "enc1" || n == "enc2" || n == "dec2" || n == "dec1");
+        };
         for (const auto& L : kLayers) {
             if (strcmp(L.name, "enc0") == 0 && w64_layer_on("enc0") && wbt.res) {
                 k64(c, "blk_enc0_w64");
             } else if (strcmp(L.name, "dec0") == 0 && w64_layer_on("dec0") && wbt.res) {
                 k64(c, pdl16 ? "blk_dec0_pdl16_w64" : "blk_dec0_w64");
+            } else if (use_f16_w64(L.name)) {
+                k64(c, std::string("blk_") + L.name + "_w64");
             } else if (!lanes(c, L.name, "_la")) {
                 c.K(strcmp(L.name, "dec0") == 0 && pdl16 ? "blk_dec0_pdl16" : kname(c, L.name));
             }
@@ -850,6 +855,12 @@ struct ModelK : Model {
             tile(s + ".wov", 64, 32), tile(s + ".tab", 128, 64), tile(s + ".w1", 128, 32), tile(s + ".w2", 32, 128);
         }
         tile("enc0.wm", 64, 128), tile("dec0.wu", 128, 64), tile("dec0.wp", 48, 32);
+        // C=64 Wave64 FP16 blocks (pwin_w64_x.comp FP16=1): reuse existing wbt with zero extra VRAM.
+        for (const char* n : {"enc1", "enc2", "dec2", "dec1"}) {
+            const std::string s = n;
+            tile(s + ".qkv", 192, 64), tile(s + ".wo", 64, 64), tile(s + ".w1", 256, 64), tile(s + ".w2", 64, 256);
+        }
+        tile("enc1.wm", 64, 256), tile("enc2.wm", 96, 256), tile("dec2.wu", 256, 96), tile("dec1.wu", 256, 64);
         return t;
     }
 
@@ -999,6 +1010,12 @@ struct ModelK : Model {
                 out.push_back({&k64(c, kn), pc, gx, gy, 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}, -1, false, 120u});
                 return;
             }
+            if (!head_split && !tok && wbt.res && w64_layer_on(n) &&
+                (n == "enc1" || n == "enc2" || n == "dec2" || n == "dec1")) {
+                pc.a(0).a(0).a(wbt.addr);
+                out.push_back({&k64(c, "blk_" + n + "_w64"), pc, gx, gy, 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}, -1, false, 120u});
+                return;
+            }
             pc.a(0).a(0).a(wbt.res ? wbt.addr : wq.res ? wq.addr : 0);   // the tile-major (or int8) copy after the head buffers' place
             out.push_back({&c.K(last && pdl16 ? "blk_dec0_pdl16" : (tok && n != "dec5" ? "blk_" + n + "_t" : kname(c, n))), pc, gx, gy, tok ? 4u : 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}});
         };
@@ -1018,7 +1035,7 @@ struct ModelK : Model {
         }
         flow_cfg[frame & 7].clear();
         if (k_flow && flow_buf.res && w64_layer_on("enc0") && w64_layer_on("enc1") && w64_layer_on("enc2") &&
-            w64_layer_on("dec2") && w64_layer_on("dec1") && w64_layer_on("dec0") && fp8) {
+            w64_layer_on("dec2") && w64_layer_on("dec1") && w64_layer_on("dec0")) {
             // Wire 2D 3x3 Flow on enc0(0)->enc1(1)->enc2(2) and dec2(n-3)->dec1(n-2)->dec0(n-1)
             const int n_disp = int(out.size());
             const int idx_e[3] = {0, 1, 2};

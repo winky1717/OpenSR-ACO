@@ -9,7 +9,9 @@
 #define OSR_PWIN_W64_GLSL
 
 #extension GL_EXT_shader_explicit_arithmetic_types : require
+#ifndef W64_NO_FP8
 #extension GL_EXT_float_e4m3 : require
+#endif
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -20,8 +22,10 @@
 #define W64_MH  coopmat<float16_t,   gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define W64_MHA coopmat<float16_t,   gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define W64_MHB coopmat<float16_t,   gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#ifndef W64_NO_FP8
 #define W64_MAA coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define W64_MBB coopmat<floate4m3_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer W64U4R { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer W64U2R { uvec2 v[]; };
@@ -32,8 +36,15 @@ uint w64_col() { return gl_SubgroupInvocationID & 15u; }
 uint w64_cb()  { return ((gl_SubgroupInvocationID & 16u) >> 1u) | ((gl_SubgroupInvocationID & 32u) >> 3u); }
 
 // Zero-cost register reinterpretation between transposed A and B/Acc fragments.
+#ifndef W64_NO_FP8
 W64_MAA w64_as_a(W64_MBB b) {
     W64_MAA a;
+    [[unroll]] for (int i = 0; i < 4; ++i) a[i] = b[i];
+    return a;
+}
+#endif
+W64_MHA w64_as_a16_from_b16(W64_MHB b) {
+    W64_MHA a;
     [[unroll]] for (int i = 0; i < 4; ++i) a[i] = b[i];
     return a;
 }
@@ -55,6 +66,7 @@ float w64_col_sum(float v) {
     return v;
 }
 
+#ifndef W64_NO_FP8
 // FP32 -> packed 4x E4M3 uint using hardware saturated conversion under OSR_ACO (0 mixed FP8).
 #ifdef OSR_ACO
 fe4m3vec2 w64_qe4_pair(vec2 x) {
@@ -106,6 +118,34 @@ void w64_u2_to_b2(uvec2 q, out W64_MBB b0, out W64_MBB b1) {
         b0[i] = W64_E8(q.x, i);
         b1[i] = W64_E8(q.y, i);
     }
+}
+#endif
+
+// Tile-major 16x16 FP16 load from p.wbt (512B per tile, row-major [16][16]):
+// Lane l loads (row=col, k=cb..cb+3) = 8B -> valid as both W64_MHA (W RM) and W64_MHB (W^T CM)!
+uvec2 w64_ld_t16(uint64_t base, int mat_bytes, int K, int r0, int k0) {
+    const uint tile = uint(((r0 >> 4) * (K >> 4) + (k0 >> 4)) * 256);
+    const uint elem = tile + w64_col() * 16u + w64_cb();
+    return W64U2R(base + uint64_t(uint(mat_bytes) + elem * 2u)).v[0];
+}
+
+W64_MHA w64_u2_to_a16(uvec2 d) {
+    const f16vec2 a = unpackFloat2x16(d.x), b = unpackFloat2x16(d.y);
+    W64_MHA m;
+    m[0] = a.x; m[1] = a.y; m[2] = b.x; m[3] = b.y;
+    return m;
+}
+
+W64_MHB w64_u2_to_b16(uvec2 d) {
+    const f16vec2 a = unpackFloat2x16(d.x), b = unpackFloat2x16(d.y);
+    W64_MHB m;
+    m[0] = a.x; m[1] = a.y; m[2] = b.x; m[3] = b.y;
+    return m;
+}
+
+void w64_v4_to_b16(vec4 v, out W64_MHB b) {
+    const f16vec2 a = f16vec2(v.xy), c = f16vec2(v.zw);
+    b[0] = a.x; b[1] = a.y; b[2] = c.x; b[3] = c.y;
 }
 
 // Broadcast-load 4 consecutive floats at (off + cb .. cb + 3) as vec4 (16B aligned).
