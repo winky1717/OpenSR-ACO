@@ -29,7 +29,7 @@ const int kShiftT[8][2] = {{0, 2}, {5, 6}, {4, 0}, {1, 4}, {7, 5}, {2, 1}, {3, 7
 // so the new one finds them uploaded). Freed with the last context; that context holds the device.
 struct Fp8Bundle {
     Buffer wblob_f8;   // optional copy of wblob with patched FP8-layer biases; empty for stock PTQ
-    Buffer wbf8, wsf8;
+    Buffer wbf8, wbf8_w64, wsf8;
     std::map<std::string, std::pair<uint32_t, uint32_t>> f8_off;
 };
 
@@ -67,13 +67,33 @@ uint8_t k_e4m3_q(float x) {
 
 struct ModelK : Model {
     Blob blob;
-    Buffer wblob, wblob_f8, lut, wbt, wq, wbf8, wsf8;   // g_sw's, while shared
+    Buffer wblob, wblob_f8, lut, wbt, wq, wbf8, wbf8_w64, wsf8;   // g_sw's, while shared
     std::map<std::string, std::pair<uint32_t, uint32_t>> f8_off;
     uint32_t bp16_off = 0, wp16_off = 0;
     bool exp = false;
     bool pdl16 = false;
     bool fp8 = false;
     std::string fp8_skip;
+    std::string k_w64_req;        // OSR_K_W64: "", "1" (LOO best 8 layers), "all" (all 10), or comma-separated groups/layers (c32,c64,c96,c128,enc1,...)
+    bool w64_layer_on(const std::string& n) const {
+        if (k_w64_req.empty() || n == "dec5") return false;
+        if (k_w64_req == "all") return true;
+        if (k_w64_req == "1")   return n != "enc3" && n != "dec3";
+        for (size_t pos = 0; pos < k_w64_req.size(); ) {
+            size_t comma = k_w64_req.find(',', pos);
+            std::string tok = k_w64_req.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            if (tok == n) return true;
+            if (tok == "all") return true;
+            if (tok == "1"    && n != "enc3" && n != "dec3") return true;
+            if (tok == "c32"  && (n == "enc0" || n == "dec0")) return true;
+            if (tok == "c64"  && (n == "enc1" || n == "enc2" || n == "dec2" || n == "dec1")) return true;
+            if (tok == "c96"  && (n == "enc3" || n == "dec3")) return true;
+            if (tok == "c128" && (n == "enc4" || n == "dec4")) return true;
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        return false;
+    }
     bool i8 = false;              // RX 6000 int8 kernels (default c64, OSR_RDNA2_INT8): blk_<layer>_i8 where built, wq their weights
     bool i8c64 = false;           // c64 (the RX 6000 default): only the C = 64 blocks (enc2, dec2, dec1); enc0 / dec0 stay f16
     const void* wdev = nullptr;
@@ -131,7 +151,7 @@ struct ModelK : Model {
                 for (Buffer* x : {&s.wbt, &s.wq})
                     if (x->res) c.gpu->destroy(*x);
                 for (auto& [_, fb] : s.fp8_sets) {
-                    for (Buffer* x : {&fb.wblob_f8, &fb.wbf8, &fb.wsf8})
+                    for (Buffer* x : {&fb.wblob_f8, &fb.wbf8, &fb.wbf8_w64, &fb.wsf8})
                         if (x->res) c.gpu->destroy(*x);
                 }
                 g_sw.erase(wdev);
@@ -617,6 +637,20 @@ struct ModelK : Model {
                         try {
                             fb.wbf8 = c.gpu->create(wb8.size());
                             c.gpu->upload(fb.wbf8, wb8.data(), wb8.size());
+                            // Re-swizzle every 512B (16x32) Wave32 tile-pair into Wave64 2-tile layout (same size).
+                            std::vector<uint8_t> wb8_w64(wb8.size());
+                            for (size_t blk = 0; blk + 512 <= wb8.size(); blk += 512) {
+                                const uint8_t* src = wb8.data() + blk;
+                                uint8_t* dst = wb8_w64.data() + blk;
+                                for (uint32_t l = 0; l < 64; ++l) {
+                                    const uint32_t ll = l & 31u;
+                                    const uint32_t q  = l >> 5;
+                                    memcpy(dst + l * 8u + 0u, src + ll * 16u + q * 4u, 4);
+                                    memcpy(dst + l * 8u + 4u, src + ll * 16u + 8u + q * 4u, 4);
+                                }
+                            }
+                            fb.wbf8_w64 = c.gpu->create(wb8_w64.size());
+                            c.gpu->upload(fb.wbf8_w64, wb8_w64.data(), wb8_w64.size());
                             fb.wsf8 = c.gpu->create(ws8.size() * sizeof(float));
                             c.gpu->upload(fb.wsf8, ws8.data(), ws8.size() * sizeof(float));
                             if (has_ext_f8 && !ext_bias.empty()) {
@@ -627,7 +661,7 @@ struct ModelK : Model {
                             fb.f8_off = std::move(f8_off_local);
                             s.fp8_sets[active_fp8_key] = std::move(fb);
                         } catch (...) {
-                            for (Buffer* x : {&fb.wblob_f8, &fb.wbf8, &fb.wsf8})
+                            for (Buffer* x : {&fb.wblob_f8, &fb.wbf8, &fb.wbf8_w64, &fb.wsf8})
                                 if (x->res) c.gpu->destroy(*x);
                             throw;
                         }
@@ -638,6 +672,7 @@ struct ModelK : Model {
                     const Fp8Bundle& fb = s.fp8_sets.at(active_fp8_key);
                     wblob_f8 = fb.wblob_f8;
                     wbf8 = fb.wbf8;
+                    wbf8_w64 = fb.wbf8_w64;
                     wsf8 = fb.wsf8;
                     f8_off = fb.f8_off;
                 }
@@ -646,7 +681,7 @@ struct ModelK : Model {
                     for (Buffer* x : {&s.wblob, &s.lut, &s.wbt, &s.wq})
                         if (x->res) c.gpu->destroy(*x);
                     for (auto& [_, fb] : s.fp8_sets) {
-                        for (Buffer* x : {&fb.wblob_f8, &fb.wbf8, &fb.wsf8})
+                        for (Buffer* x : {&fb.wblob_f8, &fb.wbf8, &fb.wbf8_w64, &fb.wsf8})
                             if (x->res) c.gpu->destroy(*x);
                     }
                     g_sw.erase(c.gpu->key());
@@ -656,8 +691,13 @@ struct ModelK : Model {
             ++s.refs, wdev = c.gpu->key(), wblob = s.wblob, lut = s.lut, wbt = s.wbt, wq = s.wq;
             bp16_off = s.bp16_off, wp16_off = s.wp16_off;
             fp8_skip = fp8_skip_req;
-            c.log("preset K mode: %s | inner blocks: %s%s", pdl16 ? "experimental (PDL16+rlin)" : "lossless",
-                  fp8 ? "FP8 WMMA (RDNA4)" : "FP16", fp8 && !fp8_skip.empty() ? (" skip=" + fp8_skip).c_str() : "");
+            if (!c.rdna3 && !c.rdna2) {
+                if (const char* w64e = getenv("OSR_K_W64"); w64e && w64e[0] && strcmp(w64e, "0") != 0)
+                    k_w64_req = w64e;
+            }
+            c.log("preset K mode: %s | inner blocks: %s%s%s", pdl16 ? "experimental (PDL16+rlin)" : "lossless",
+                  fp8 ? "FP8 WMMA (RDNA4)" : "FP16", fp8 && !fp8_skip.empty() ? (" skip=" + fp8_skip).c_str() : "",
+                  !k_w64_req.empty() ? (" | W64=" + k_w64_req).c_str() : "");
         }
         if (const char* dd = getenv("OSR_DEBUG_DUMP")) {   // development only: blob and table for tools/sr_rt_check.py
             FILE* f = _wfopen((std::filesystem::path(dd) / "blob.bin").c_str(), L"wb");
@@ -683,9 +723,19 @@ struct ModelK : Model {
         auto use_f8 = [&](const std::string& n) {
             return fp8 && n != "enc0" && n != "dec5" && n != "dec0" && fp8_skip.find(n) == std::string::npos;
         };
+        auto use_f8_w64 = [&](const std::string& n) {
+            return use_f8(n) && wbf8_w64.res && w64_layer_on(n);
+        };
         for (const auto& L : kLayers) {
-            if (!lanes(c, L.name, "_la")) c.K(strcmp(L.name, "dec0") == 0 && pdl16 ? "blk_dec0_pdl16" : kname(c, L.name));
-            if (use_f8(L.name)) c.K(std::string("blk_") + L.name + "_f8");
+            if (strcmp(L.name, "enc0") == 0 && w64_layer_on("enc0") && wbt.res) {
+                k64(c, "blk_enc0_w64");
+            } else if (strcmp(L.name, "dec0") == 0 && w64_layer_on("dec0") && wbt.res) {
+                k64(c, pdl16 ? "blk_dec0_pdl16_w64" : "blk_dec0_w64");
+            } else if (!lanes(c, L.name, "_la")) {
+                c.K(strcmp(L.name, "dec0") == 0 && pdl16 ? "blk_dec0_pdl16" : kname(c, L.name));
+            }
+            if (use_f8_w64(L.name)) k64(c, std::string("blk_") + L.name + "_f8_w64");
+            else if (use_f8(L.name)) c.K(std::string("blk_") + L.name + "_f8");
         }
         if (!c.rdna2)   // never run there (build_network)
             for (const char* n : {"enc3", "enc4", "dec4", "dec3"}) c.K(std::string("blk_") + n + "_t");
@@ -900,8 +950,19 @@ struct ModelK : Model {
             }
             if (run_f8) {
                 auto [wo8, so8] = f8_off.at(n);
+                if (wbf8_w64.res && w64_layer_on(n)) {
+                    pc.a(wbf8_w64.addr + wo8).a(wsf8.addr + so8).a(wbt.res ? wbt.addr : 0);
+                    out.push_back({&k64(c, "blk_" + n + "_f8_w64"), pc, gx, gy, 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}});
+                    return;
+                }
                 pc.a(wbf8.addr + wo8).a(wsf8.addr + so8).a(wbt.res ? wbt.addr : 0);
                 out.push_back({&c.K("blk_" + n + "_f8"), pc, gx, gy, 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}});
+                return;
+            }
+            if ((n == "enc0" || n == "dec0") && wbt.res && w64_layer_on(n)) {
+                pc.a(0).a(0).a(wbt.addr);
+                const std::string kn = (n == "enc0") ? "blk_enc0_w64" : (pdl16 ? "blk_dec0_pdl16_w64" : "blk_dec0_w64");
+                out.push_back({&k64(c, kn), pc, gx, gy, 1u, {r_src, r_skp, nullptr, nullptr}, {r_out, r_o2}});
                 return;
             }
             pc.a(0).a(0).a(wbt.res ? wbt.addr : wq.res ? wq.addr : 0);   // the tile-major (or int8) copy after the head buffers' place
